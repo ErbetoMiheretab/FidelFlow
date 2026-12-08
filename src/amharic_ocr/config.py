@@ -31,14 +31,20 @@ class OCRConfig:
     use_tesseract: bool = True
     use_easyocr: bool = False
 
-    # Languages to load.
-    languages: list[str] = field(default_factory=lambda: ["amh", "eng"])
+    # Languages to load. Default to Amharic-only ('amh') for primary passes so
+    # English dictionary beams do not hallucinate Latin tokens ('AA', 'PA', etc.)
+    # on Fidel glyphs. When ``auto_mixed_english`` is enabled, lines that look
+    # like genuine Latin/English text are selectively re-checked with 'amh+eng'.
+    languages: list[str] = field(default_factory=lambda: ["amh"])
+    auto_mixed_english: bool = True
 
     # Tesseract configuration. PSM 3 (fully automatic page segmentation) is
-    # safer than PSM 6 for unknown books with headers, footnotes or columns.
+    # safer than PSM 6 for unknown books with headers, footnotes or columns,
+    # with an automatic PSM 6 fallback when PSM 3 drops lines or text.
     tesseract_psm: int = 3
     tesseract_oem: int = 1
     layout_mode: Literal["auto", "page", "block", "line"] = "auto"
+    layout_fallback: bool = True
 
     # EasyOCR configuration.
     easyocr_gpu: bool = False
@@ -50,10 +56,15 @@ class OCRConfig:
         default_factory=lambda: ["raw", "normalized", "local"]
     )
 
-    # Geometry correction. Deskewing is skipped when the estimated angle is
-    # unreliable or large; the decision is recorded in diagnostics.
+    # Geometry correction. Orientation checks for 90/270-degree sideways scans;
+    # deskewing is skipped when the estimated angle is unreliable or large.
+    auto_orient: bool = True
     auto_deskew: bool = True
     max_deskew_angle: float = 10.0
+
+    # Line-level multi-variant fusion aligns extracted lines across variants and
+    # picks the cleanest reading per line when confidence/quality improves.
+    line_level_fusion: bool = True
 
     # Opt-in destructive transformations. These are off by default because
     # they can remove footnotes, marginalia, page numbers or text near a
@@ -74,14 +85,20 @@ class OCRConfig:
     detect_numerals: bool = True
     include_numeral_candidate: bool = True
     # Contextual Latin-lookalike repair is only attempted on numeral-heavy
-    # regions. Automatic Arabic-digit conversion and run de-duplication are
-    # opt-in because both can change genuine numbers.
+    # regions or tokens directly containing Ethiopic numerals. Automatic
+    # Arabic-digit conversion and run de-duplication are opt-in because both
+    # can change genuine numbers.
     apply_numeral_corrections: bool = True
     convert_latin_digits: bool = False
     deduplicate_numeral_runs: bool = False
 
-    # Only lines that contain nothing but scanner noise are removed. Stripping
-    # leading/trailing dashes or punctuation is opt-in via this flag.
+    # Conservative Ethiopic punctuation normalization (e.g. ASCII ':' or
+    # isolated '|'/'+' between Fidel words on hulet-neteb pages).
+    normalize_ethiopic_punctuation: bool = True
+
+    # Only lines that contain nothing but scanner noise (or tiny margin edge
+    # specks outside the text body) are removed. Stripping leading/trailing
+    # dashes or punctuation is opt-in via ``strip_margin_noise_edges``.
     clean_margin_artifacts: bool = True
     strip_margin_noise_edges: bool = False
 

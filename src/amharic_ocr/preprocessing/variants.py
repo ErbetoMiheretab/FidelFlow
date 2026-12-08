@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import cv2
 import numpy as np
 
 from .image_prep import (
@@ -22,6 +23,7 @@ from .image_prep import (
     remove_scan_artifacts,
     to_grayscale,
 )
+from .page_analysis import estimate_glyph_height
 
 
 @dataclass
@@ -30,12 +32,14 @@ class PreprocessedVariant:
     image: np.ndarray
     description: str
     transformations: list[dict] = field(default_factory=list)
+    scale_factor: float = 1.0
 
     def summary(self) -> dict:
         return {
             "name": self.name,
             "description": self.description,
             "shape": list(self.image.shape),
+            "scale_factor": self.scale_factor,
             "transformations": self.transformations,
         }
 
@@ -111,7 +115,43 @@ def build_preprocessing_variants(
 
     base = working_image if working_image is not None else original_image
     cleaned_base, cleanup_changes = _apply_optional_cleanup(base, config)
-    cleaned_transformations = list(geometry_transformations or []) + cleanup_changes
+    cleaned_gray = to_grayscale(cleaned_base)
+    glyph_height = estimate_glyph_height(cleaned_gray)
+    scale_factor = 1.0
+    scale_changes: list[dict] = []
+
+    if (
+        glyph_height is not None
+        and 4.0 <= glyph_height < 22.0
+        and max(cleaned_gray.shape[:2]) < 2800
+    ):
+        scale_factor = min(2.5, 32.0 / glyph_height)
+        if scale_factor >= 1.25:
+            before_shape = list(cleaned_gray.shape)
+            cleaned_gray = cv2.resize(
+                cleaned_gray,
+                None,
+                fx=scale_factor,
+                fy=scale_factor,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            glyph_height = glyph_height * scale_factor
+            scale_changes.append(
+                {
+                    "name": "glyph_scale_normalize",
+                    "requested": False,
+                    "applied": True,
+                    "scale_factor": round(float(scale_factor), 3),
+                    "before_shape": before_shape,
+                    "after_shape": list(cleaned_gray.shape),
+                }
+            )
+        else:
+            scale_factor = 1.0
+
+    cleaned_transformations = (
+        list(geometry_transformations or []) + cleanup_changes + scale_changes
+    )
 
     variants: list[PreprocessedVariant] = []
     seen: set[str] = set()
@@ -129,33 +169,47 @@ def build_preprocessing_variants(
                     image=to_grayscale(original_image),
                     description="Untouched grayscale page (safety baseline).",
                     transformations=[],
+                    scale_factor=1.0,
                 )
             )
         elif name == "normalized":
             variants.append(
                 PreprocessedVariant(
                     name="normalized",
-                    image=normalize_background(to_grayscale(cleaned_base)),
+                    image=normalize_background(cleaned_gray, glyph_height=glyph_height),
                     description="Background/illumination normalisation, no binarisation.",
                     transformations=cleaned_transformations,
+                    scale_factor=scale_factor,
                 )
             )
         elif name == "local":
             variants.append(
                 PreprocessedVariant(
                     name="local",
-                    image=preprocess_for_text(cleaned_base, use_sauvola=True),
-                    description="Background normalisation plus Sauvola local thresholding.",
+                    image=preprocess_for_text(
+                        cleaned_gray,
+                        use_sauvola=True,
+                        enhance_contrast=False,
+                        glyph_height=glyph_height,
+                    ),
+                    description="Background normalisation plus resolution-scaled Sauvola local thresholding.",
                     transformations=cleaned_transformations,
+                    scale_factor=scale_factor,
                 )
             )
         elif name == "otsu":
             variants.append(
                 PreprocessedVariant(
                     name="otsu",
-                    image=preprocess_for_text(cleaned_base, use_sauvola=False),
+                    image=preprocess_for_text(
+                        cleaned_gray,
+                        use_sauvola=False,
+                        enhance_contrast=False,
+                        glyph_height=glyph_height,
+                    ),
                     description="Background normalisation plus global Otsu thresholding.",
                     transformations=cleaned_transformations,
+                    scale_factor=scale_factor,
                 )
             )
 

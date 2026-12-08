@@ -14,13 +14,12 @@ import cv2
 import numpy as np
 
 
-def _column_ink_profile(image: np.ndarray) -> np.ndarray:
+from .image_prep import normalize_background
+
+
+def _column_ink_profile(binary_inv: np.ndarray) -> np.ndarray:
     """Return the fraction of foreground ink in each image column."""
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    _, binary = cv2.threshold(
-        gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-    )
-    return np.count_nonzero(binary, axis=0) / max(gray.shape[0], 1)
+    return np.count_nonzero(binary_inv, axis=0) / max(binary_inv.shape[0], 1)
 
 
 def _smooth_profile(profile: np.ndarray, window: int) -> np.ndarray:
@@ -50,20 +49,41 @@ def _content_bounds(binary: np.ndarray) -> tuple[int, int, int, int]:
     """
     Estimate the ink-bearing content rectangle.
 
-    Photographed pages often have large blank margins and a small scanner
-    watermark at the bottom. A plain bounding box would count those, making a
-    landscape spread look portrait. Keeping only the largest contiguous row
-    band drops isolated watermarks, while the full column span preserves both
-    halves of a spread.
+    Photographed pages often have blank margins and a detached scanner watermark
+    near the bottom edge. Normal paragraph breaks are kept inside the content
+    box, while small detached edge artifacts separated by a wide blank gap are
+    dropped so they do not distort the page aspect ratio.
     """
     h, w = binary.shape[:2]
     row_ink = np.count_nonzero(binary, axis=1) / max(w, 1)
     col_ink = np.count_nonzero(binary, axis=0) / max(h, 1)
 
     row_threshold = max(0.002, float(np.percentile(row_ink, 95)) * 0.02)
-    row_runs = _runs(row_ink > row_threshold, max_gap=max(3, h // 100))
+    row_runs = _runs(row_ink > row_threshold, max_gap=max(6, h // 40))
     if row_runs:
-        y0, y1 = max(row_runs, key=lambda run: (run[1] - run[0], sum(row_ink[run[0] : run[1] + 1])))
+        total_row_ink = max(float(np.sum(row_ink)), 1e-6)
+        primary = max(
+            row_runs,
+            key=lambda run: (float(np.sum(row_ink[run[0] : run[1] + 1])), run[1] - run[0]),
+        )
+        wide_gap = max(24, int(h * 0.08))
+        kept_runs: list[tuple[int, int]] = []
+        for run in row_runs:
+            span = run[1] - run[0] + 1
+            run_ink_share = float(np.sum(row_ink[run[0] : run[1] + 1])) / total_row_ink
+            gap_to_primary = max(primary[0] - run[1], run[0] - primary[1], 0)
+            is_detached_edge_artifact = (
+                run != primary
+                and gap_to_primary > wide_gap
+                and span < max(20, int(h * 0.04))
+                and run_ink_share < 0.04
+            )
+            if not is_detached_edge_artifact:
+                kept_runs.append(run)
+        if not kept_runs:
+            kept_runs = [primary]
+        y0 = min(run[0] for run in kept_runs)
+        y1 = max(run[1] for run in kept_runs)
     else:
         y0, y1 = 0, h - 1
 
@@ -99,12 +119,8 @@ def detect_page_gutter(
     The result is deliberately conservative. ``possible_facing_pages`` is only
     true when a gutter or dark binding shadow near the middle has content on
     both sides **and** the ink-bearing content region has a landscape-ish
-    aspect ratio. A single portrait page with a wide centre margin is therefore
-    not silently cut in half, while a photographed spread inside a portrait
-    scan can still be recognised.
-
-    Returns a JSON-serialisable dictionary with the split coordinate,
-    confidence, and reasons so callers can expose the decision to users.
+    aspect ratio. Background illumination is normalized before thresholding so
+    uneven lighting does not flood one side of a photographed spread.
     """
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
     h, w = gray.shape[:2]
@@ -124,8 +140,9 @@ def detect_page_gutter(
         result["warnings"].append("Image is too small for reliable gutter detection.")
         return result
 
+    norm_gray = normalize_background(gray)
     _, binary = cv2.threshold(
-        gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+        norm_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
     )
     content_x0, content_x1, content_y0, content_y1 = _content_bounds(binary)
     content_w = max(1, content_x1 - content_x0 + 1)
@@ -143,7 +160,7 @@ def detect_page_gutter(
         }
     )
 
-    profile = _column_ink_profile(gray)
+    profile = _column_ink_profile(binary)
     smooth = _smooth_profile(profile, max(3, w // 200))
 
     # Search inside the content rectangle rather than the whole scan: blank
@@ -206,12 +223,12 @@ def detect_page_gutter(
             }
         )
 
-    # 2) A dark binding shadow. Photographed open books often show the gutter
-    # as a near-continuous dark band rather than a blank one. Measure vertical
-    # continuity within the content rows so sparse text columns do not look
-    # like a binding.
-    content_rows = binary[content_y0 : content_y1 + 1]
-    dark_fraction = np.count_nonzero(content_rows, axis=0) / content_h
+    # 2) A dark binding shadow measured from raw brightness continuity inside
+    # content rows so illumination normalization does not hide a genuine spine.
+    raw_paper_p90 = float(np.percentile(gray, 90))
+    dark_cutoff = min(135.0, max(60.0, raw_paper_p90 * 0.55))
+    raw_dark_rows = gray[content_y0 : content_y1 + 1] < dark_cutoff
+    dark_fraction = np.count_nonzero(raw_dark_rows, axis=0) / content_h
     dark_smooth = _smooth_profile(dark_fraction, max(3, w // 200))
     dark_region = dark_smooth[x0:x1]
     high_threshold = max(0.28, float(np.percentile(dark_region, 75)) * 1.6)
