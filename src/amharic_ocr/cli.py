@@ -24,6 +24,13 @@ def _parse_preprocessing(value: str) -> list[str]:
     return names
 
 
+def _parse_languages(value: str) -> list[str]:
+    langs = [part.strip().lower() for part in value.split("+") if part.strip()]
+    if len(langs) == 1 and "," in langs[0]:
+        langs = [part.strip().lower() for part in langs[0].split(",") if part.strip()]
+    return langs or ["amh"]
+
+
 def _build_config(args) -> OCRConfig:
     variants = list(args.preprocess)
     if args.sauvola and "local" not in variants:
@@ -36,12 +43,17 @@ def _build_config(args) -> OCRConfig:
         use_tesseract=not args.no_tesseract,
         use_easyocr=args.use_easyocr,
         easyocr_gpu=args.gpu,
+        languages=list(args.lang),
+        auto_mixed_english=not args.no_mixed_english,
         tesseract_psm=args.psm,
         layout_mode=args.layout,
+        layout_fallback=not args.no_layout_fallback,
         min_char_threshold=args.min_char,
         output_dir=args.output_dir,
         use_sauvola=args.sauvola,
         preprocessing_variants=variants,
+        auto_orient=not args.no_auto_orient,
+        line_level_fusion=not args.no_line_fusion,
         crop_to_content=args.crop,
         remove_binding_shadow=args.remove_shadow,
         remove_scan_artifacts=args.trim_edges,
@@ -49,6 +61,7 @@ def _build_config(args) -> OCRConfig:
         apply_numeral_corrections=not args.no_numeral_corrections,
         convert_latin_digits=args.convert_digits,
         deduplicate_numeral_runs=args.deduplicate_numerals,
+        normalize_ethiopic_punctuation=not args.no_punct_normalize,
         clean_margin_artifacts=not args.no_clean_margin,
         strip_margin_noise_edges=args.strip_margin_edges,
         render_pdf=args.render_pdf,
@@ -160,6 +173,18 @@ def main():
         help="Enable GPU for EasyOCR if installed (default: False)",
     )
     parser.add_argument(
+        "--lang",
+        type=_parse_languages,
+        default=["amh"],
+        metavar="LANGS",
+        help="Tesseract languages to use for primary OCR (default: amh; e.g. amh+eng)",
+    )
+    parser.add_argument(
+        "--no-mixed-english",
+        action="store_true",
+        help="Disable selective amh+eng re-check on lines containing Latin/English text",
+    )
+    parser.add_argument(
         "--psm",
         type=int,
         default=3,
@@ -170,6 +195,21 @@ def main():
         choices=["auto", "page", "block", "line"],
         default="auto",
         help="Layout mode override: block=PSM 6, line=PSM 7, auto/page use --psm",
+    )
+    parser.add_argument(
+        "--no-layout-fallback",
+        action="store_true",
+        help="Disable automatic PSM 6 fallback when PSM 3 misses text or has low confidence",
+    )
+    parser.add_argument(
+        "--no-auto-orient",
+        action="store_true",
+        help="Disable automatic 90/270-degree orientation detection",
+    )
+    parser.add_argument(
+        "--no-line-fusion",
+        action="store_true",
+        help="Disable line-level multi-variant fusion across preprocessing candidates",
     )
     parser.add_argument(
         "--preprocess",
@@ -220,6 +260,11 @@ def main():
         "--deduplicate-numerals",
         action="store_true",
         help="Opt in to collapsing 3+ repeated identical numerals (can change valid values)",
+    )
+    parser.add_argument(
+        "--no-punct-normalize",
+        action="store_true",
+        help="Disable conservative Ethiopic wordspace punctuation normalization",
     )
     parser.add_argument(
         "--no-clean-margin",
