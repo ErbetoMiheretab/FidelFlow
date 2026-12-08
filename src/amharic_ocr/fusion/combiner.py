@@ -11,17 +11,28 @@ candidates competing as full-page text.
 from __future__ import annotations
 
 import math
+import re
+import statistics
 
 from ..engines.base import OCRResult
 
 _GARBAGE_CHARS = set("|~^\\_`<>{}[]")
+_ALLOWED_PUNCTUATION = set(".,;:!?()[]{}<>«»'\"“”‘’\\/-—–•…°©®™+")
+_MIXED_ALPHA_ETH_RE = re.compile(
+    r"(?:[A-Za-z][\u1200-\u137f]|[\u1200-\u137f][A-Za-z]|[\u1200-\u137f]\d+[\u1200-\u137f])"
+)
+_SHORT_CAPS_LATIN_RE = re.compile(r"^[A-Za-z]{1,2}$")
+
+
+def _is_ethiopic_char(ch: str) -> bool:
+    return "\u1200" <= ch <= "\u137f"
 
 
 def _ethiopic_ratio(text: str) -> float:
     """Fraction of characters in the Ethiopic Unicode block (U+1200-U+137F)."""
     if not text:
         return 0.0
-    ethiopic = sum(1 for c in text if "\u1200" <= c <= "\u137f")
+    ethiopic = sum(1 for c in text if _is_ethiopic_char(c))
     return ethiopic / len(text)
 
 
@@ -33,12 +44,70 @@ def _unknown_ratio(text: str) -> float:
     for c in text:
         if c.isspace():
             continue
-        if "\u1200" <= c <= "\u137f":
+        if _is_ethiopic_char(c):
             continue
-        if c.isascii() and (c.isalnum() or c in ".,;:!?()[]{}<>«»'\"\\/-—–"):
+        if c.isalnum() or c in _ALLOWED_PUNCTUATION:
             continue
         unknown += 1
     return unknown / len(text)
+
+
+def _token_quality_metrics(text: str) -> dict:
+    """Compute script-consistency and fragmentation signals on OCR text."""
+    tokens = text.split()
+    if not tokens:
+        return {
+            "valid_script_ratio": 0.0,
+            "mixed_script_ratio": 0.0,
+            "isolated_latin_noise_ratio": 0.0,
+            "avg_token_len": 0.0,
+            "fragmentation_penalty": 0.0,
+        }
+
+    eth_tokens = sum(1 for t in tokens if any(_is_ethiopic_char(c) for c in t))
+    mostly_eth = eth_tokens >= len(tokens) * 0.4
+
+    mixed_tokens = sum(1 for t in tokens if _MIXED_ALPHA_ETH_RE.search(t))
+    short_latin_tokens = (
+        sum(1 for t in tokens if _SHORT_CAPS_LATIN_RE.match(t))
+        if mostly_eth
+        else 0
+    )
+
+    non_space = [c for c in text if not c.isspace()]
+    if non_space:
+        valid_chars = 0
+        for t in tokens:
+            t_has_eth = any(_is_ethiopic_char(c) for c in t)
+            t_is_digit = any(c.isdigit() for c in t) and not _MIXED_ALPHA_ETH_RE.search(t)
+            t_is_real_latin = sum(1 for c in t if c.isascii() and c.isalpha()) >= 3
+            for c in t:
+                if _is_ethiopic_char(c) or c.isdigit() or c in _ALLOWED_PUNCTUATION:
+                    if c not in _GARBAGE_CHARS:
+                        valid_chars += 1
+                elif c.isascii() and c.isalpha() and (t_is_real_latin or not mostly_eth):
+                    valid_chars += 1
+                elif t_has_eth and c.isalnum() and c not in _GARBAGE_CHARS:
+                    valid_chars += 1
+        # Deduplicate double-counting by clamping to 1.0
+        valid_script_ratio = min(1.0, valid_chars / len(non_space))
+    else:
+        valid_script_ratio = 0.0
+
+    avg_tok_len = sum(len(t) for t in tokens) / len(tokens)
+    frag_penalty = (
+        max(0.0, (1.8 - avg_tok_len) * 0.12)
+        if len(tokens) >= 8 and avg_tok_len < 1.8
+        else 0.0
+    )
+
+    return {
+        "valid_script_ratio": valid_script_ratio,
+        "mixed_script_ratio": mixed_tokens / len(tokens),
+        "isolated_latin_noise_ratio": short_latin_tokens / len(tokens),
+        "avg_token_len": avg_tok_len,
+        "fragmentation_penalty": frag_penalty,
+    }
 
 
 def score_ocr_result_detailed(result: OCRResult) -> dict:
@@ -56,22 +125,23 @@ def score_ocr_result_detailed(result: OCRResult) -> dict:
     eth_ratio = _ethiopic_ratio(text)
     unknown_ratio = _unknown_ratio(text)
     garbage_ratio = sum(1 for c in text if c in _GARBAGE_CHARS) / len(text)
+    tok_metrics = _token_quality_metrics(text)
 
-    # Logarithmic length factor: more complete text is useful, but a long
-    # hallucinated run must not automatically beat a shorter clean result.
-    length_factor = min(math.log1p(len(text)) / math.log1p(1000), 1.0)
+    # Logarithmic length factor up to 2500 chars so normal 1200-1800 char pages
+    # still reward completeness over truncated variants.
+    length_factor = min(math.log1p(len(text)) / math.log1p(2500), 1.0)
 
-    # Numeral-only candidates may contain real numerals but are not evidence
-    # for the rest of the page. Keep them available but do not let them win as
-    # full-page text by default.
-    scope_penalty = 0.15 if result.metadata.get("scope") == "numerals" else 0.0
+    scope_penalty = 0.15 if (result.metadata or {}).get("scope") == "numerals" else 0.0
 
     score = (
-        (confidence * 0.30)
-        + (eth_ratio * 0.20)
-        + (length_factor * 0.20)
+        (confidence * 0.35)
+        + (tok_metrics["valid_script_ratio"] * 0.20)
+        + (length_factor * 0.25)
         - (garbage_ratio * 0.45)
         - (unknown_ratio * 0.25)
+        - (tok_metrics["mixed_script_ratio"] * 0.20)
+        - (tok_metrics["isolated_latin_noise_ratio"] * 0.15)
+        - tok_metrics["fragmentation_penalty"]
         - scope_penalty
     )
     return {
@@ -79,9 +149,15 @@ def score_ocr_result_detailed(result: OCRResult) -> dict:
         "components": {
             "confidence": round(float(confidence), 4),
             "ethiopic_ratio": round(float(eth_ratio), 4),
+            "valid_script_ratio": round(float(tok_metrics["valid_script_ratio"]), 4),
             "length_factor": round(float(length_factor), 4),
             "garbage_ratio": round(float(garbage_ratio), 5),
             "unknown_ratio": round(float(unknown_ratio), 5),
+            "mixed_script_ratio": round(float(tok_metrics["mixed_script_ratio"]), 5),
+            "isolated_latin_noise_ratio": round(
+                float(tok_metrics["isolated_latin_noise_ratio"]), 5
+            ),
+            "fragmentation_penalty": round(float(tok_metrics["fragmentation_penalty"]), 5),
             "scope_penalty": scope_penalty,
             "chars": len(text),
         },
@@ -91,6 +167,234 @@ def score_ocr_result_detailed(result: OCRResult) -> dict:
 def score_ocr_result(result: OCRResult) -> float:
     """Composite ranking score for an OCR candidate (higher is better)."""
     return float(score_ocr_result_detailed(result)["score"])
+
+
+def _score_line(text: str, conf: float | None) -> float:
+    """Score a single aligned text line for multi-variant fusion."""
+    stripped = text.strip()
+    if not stripped:
+        return -1.0
+    c = float(conf) if conf is not None and conf >= 0 else 0.5
+    metrics = _token_quality_metrics(stripped)
+    garbage_ratio = sum(1 for ch in stripped if ch in _GARBAGE_CHARS) / len(stripped)
+    unknown_ratio = _unknown_ratio(stripped)
+    return (
+        (c * 0.48)
+        + (metrics["valid_script_ratio"] * 0.27)
+        + (min(len(stripped) / 40.0, 1.0) * 0.10)
+        - (garbage_ratio * 0.50)
+        - (unknown_ratio * 0.30)
+        - (metrics["mixed_script_ratio"] * 0.25)
+        - (metrics["isolated_latin_noise_ratio"] * 0.20)
+        - metrics["fragmentation_penalty"]
+    )
+
+
+def _has_applied_deskew(result: OCRResult) -> bool:
+    for tr in (result.metadata or {}).get("transformations", []) or []:
+        if tr.get("name") == "deskew" and tr.get("applied"):
+            return True
+    return False
+
+
+def _vertical_overlap(b1: list[int], b2: list[int]) -> float:
+    y1_a, h_a = int(b1[1]), max(int(b1[3]), 1)
+    y1_b, h_b = int(b2[1]), max(int(b2[3]), 1)
+    y2_a, y2_b = y1_a + h_a, y1_b + h_b
+    inter = max(0, min(y2_a, y2_b) - max(y1_a, y1_b))
+    return inter / min(h_a, h_b)
+
+
+def _horizontal_compatible(b1: list[int], b2: list[int]) -> bool:
+    x1_a, w_a = int(b1[0]), max(int(b1[2]), 1)
+    x1_b, w_b = int(b2[0]), max(int(b2[2]), 1)
+    x2_a, x2_b = x1_a + w_a, x1_b + w_b
+    inter = max(0, min(x2_a, x2_b) - max(x1_a, x1_b))
+    if inter > 0:
+        return True
+    # Also allow short line shifts within the same page band if close
+    return abs((x1_a + x2_a) - (x1_b + x2_b)) * 0.5 <= max(w_a, w_b, 80)
+
+
+def fuse_variant_results(results: list[OCRResult]) -> OCRResult | None:
+    """
+    Combine same-geometry preprocessing candidates at the line level.
+
+    Aligns bounding-box line regions across variants, upgrades degraded lines
+    only when an aligned sibling scores clearly higher, and recovers isolated
+    lines missed by the top single-page candidate.
+    """
+    valid = [
+        r
+        for r in results
+        if (r.metadata or {}).get("scope", "page") == "page"
+        and r.text.strip()
+        and not r.text.startswith("[ERROR")
+        and not r.text.startswith("[Tesseract Error")
+        and not r.text.startswith("[EasyOCR Error")
+        and (r.metadata or {}).get("regions")
+    ]
+    if len(valid) < 2:
+        return None
+
+    best = max(valid, key=score_ocr_result)
+    best_deskewed = _has_applied_deskew(best)
+    # Only align candidates that share the same pixel coordinate frame.
+    siblings = [
+        r for r in valid if r is not best and _has_applied_deskew(r) == best_deskewed
+    ]
+    if not siblings:
+        return None
+
+    best_regions = [dict(r) for r in (best.metadata or {}).get("regions", [])]
+    if not best_regions:
+        return None
+
+    fused_regions: list[dict] = []
+    upgraded_lines = 0
+    recovered_lines = 0
+    source_counts: dict[str, int] = {}
+    best_name = str((best.metadata or {}).get("variant", best.engine_name))
+
+    for region in best_regions:
+        bbox = region.get("bbox")
+        if not bbox or len(bbox) != 4:
+            fused_regions.append(region)
+            continue
+
+        cur_text = str(region.get("text", ""))
+        cur_conf = region.get("confidence")
+        cur_score = _score_line(cur_text, cur_conf)
+
+        chosen = dict(region)
+        chosen_variant = best_name
+        chosen_score = cur_score
+
+        for sib in siblings:
+            sib_name = str((sib.metadata or {}).get("variant", sib.engine_name))
+            sib_regions = (sib.metadata or {}).get("regions", []) or []
+            matches = [
+                sr
+                for sr in sib_regions
+                if sr.get("bbox")
+                and len(sr["bbox"]) == 4
+                and _vertical_overlap(bbox, sr["bbox"]) >= 0.45
+                and _horizontal_compatible(bbox, sr["bbox"])
+            ]
+            # Require strict 1-to-1 correspondence so column/table blocks don't merge.
+            if len(matches) != 1:
+                continue
+            cand = matches[0]
+            cand_text = str(cand.get("text", ""))
+            cand_conf = cand.get("confidence")
+            cand_score = _score_line(cand_text, cand_conf)
+            margin = 0.02 if (cur_conf is not None and float(cur_conf) < 0.70) else 0.04
+            if cand_text.strip() != cur_text.strip() and cand_score >= chosen_score + margin:
+                chosen["text"] = cand_text
+                chosen["confidence"] = cand_conf
+                chosen["source_variant"] = sib_name
+                chosen_variant = sib_name
+                chosen_score = cand_score
+
+        if chosen_variant != best_name:
+            upgraded_lines += 1
+        source_counts[chosen_variant] = source_counts.get(chosen_variant, 0) + 1
+        fused_regions.append(chosen)
+
+    # Recover clean lines that appear in a sibling's vertical band completely missed by best.
+    for sib in siblings:
+        sib_name = str((sib.metadata or {}).get("variant", sib.engine_name))
+        for sr in (sib.metadata or {}).get("regions", []) or []:
+            sb = sr.get("bbox")
+            if not sb or len(sb) != 4:
+                continue
+            stext = str(sr.get("text", "")).strip()
+            sconf = sr.get("confidence")
+            if len(stext) < 3 or (sconf is not None and float(sconf) < 0.62):
+                continue
+            if _score_line(stext, sconf) < 0.45:
+                continue
+            overlaps_existing = any(
+                fr.get("bbox")
+                and len(fr["bbox"]) == 4
+                and _vertical_overlap(sb, fr["bbox"]) >= 0.25
+                for fr in fused_regions
+            )
+            if not overlaps_existing:
+                rec = dict(sr)
+                rec["source_variant"] = sib_name
+                fused_regions.append(rec)
+                recovered_lines += 1
+                source_counts[sib_name] = source_counts.get(sib_name, 0) + 1
+
+    if upgraded_lines == 0 and recovered_lines == 0:
+        return None
+
+    # Sort cleanly if lines were recovered while preserving block/column order if untouched.
+    if recovered_lines > 0:
+        fused_regions.sort(
+            key=lambda r: (
+                int((r.get("bbox") or [0, 0, 0, 0])[1]),
+                int((r.get("bbox") or [0, 0, 0, 0])[0]),
+            )
+        )
+
+    heights = [
+        r["bbox"][3]
+        for r in fused_regions
+        if r.get("bbox") and len(r["bbox"]) == 4 and r["bbox"][3] > 0
+    ]
+    median_lh = float(statistics.median(heights)) if heights else 20.0
+    lines_out: list[str] = []
+    prev_bp: tuple[int, int] | None = None
+    prev_bottom: int | None = None
+    for idx, r in enumerate(fused_regions):
+        r["order"] = idx
+        bp = (int(r.get("block", 0)), int(r.get("paragraph", 0)))
+        bbox = r.get("bbox", [0, 0, 0, 0])
+        top, bottom = int(bbox[1]), int(bbox[1] + bbox[3])
+        if prev_bp is not None:
+            gap = (top - prev_bottom) if prev_bottom is not None else 0
+            if bp != prev_bp or gap > max(8.0, median_lh * 0.85):
+                lines_out.append("")
+        lines_out.append(str(r.get("text", "")))
+        prev_bp = bp
+        prev_bottom = bottom
+
+    fused_text = "\n".join(lines_out).strip()
+    weighted_confs = [
+        (float(r["confidence"]), max(1, len(str(r.get("text", "")))))
+        for r in fused_regions
+        if r.get("confidence") is not None
+    ]
+    fused_conf = (
+        float(sum(c * wt for c, wt in weighted_confs) / sum(wt for _, wt in weighted_confs))
+        if weighted_confs
+        else float(best.confidence)
+    )
+
+    fused_result = OCRResult(
+        text=fused_text,
+        confidence=fused_conf,
+        engine_name=f"{best.engine_name}_fused",
+        metadata={
+            "variant": "fused",
+            "scope": "page",
+            "preprocessing": "line_fusion",
+            "description": "Line-level multi-variant fusion across compatible candidates.",
+            "transformations": (best.metadata or {}).get("transformations", []),
+            "language_notes": (best.metadata or {}).get("language_notes", []),
+            "amharic_model_available": (best.metadata or {}).get("amharic_model_available"),
+            "regions": fused_regions,
+            "fused_base_variant": best_name,
+            "fused_upgraded_lines": upgraded_lines,
+            "fused_recovered_lines": recovered_lines,
+            "fused_sources": source_counts,
+        },
+    )
+    if score_ocr_result(fused_result) < score_ocr_result(best):
+        return None
+    return fused_result
 
 
 class OCRResultCombiner:
@@ -112,6 +416,7 @@ class OCRResultCombiner:
             if r.text.strip()
             and not r.text.startswith("[ERROR")
             and not r.text.startswith("[Tesseract Error")
+            and not r.text.startswith("[EasyOCR Error")
         ]
 
         if not valid_results:
