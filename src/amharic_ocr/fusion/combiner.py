@@ -10,6 +10,7 @@ candidates competing as full-page text.
 
 from __future__ import annotations
 
+import difflib
 import math
 import re
 import statistics
@@ -79,15 +80,15 @@ def _token_quality_metrics(text: str) -> dict:
         valid_chars = 0
         for t in tokens:
             t_has_eth = any(_is_ethiopic_char(c) for c in t)
-            t_is_digit = any(c.isdigit() for c in t) and not _MIXED_ALPHA_ETH_RE.search(t)
             t_is_real_latin = sum(1 for c in t if c.isascii() and c.isalpha()) >= 3
             for c in t:
                 if _is_ethiopic_char(c) or c.isdigit() or c in _ALLOWED_PUNCTUATION:
                     if c not in _GARBAGE_CHARS:
                         valid_chars += 1
-                elif c.isascii() and c.isalpha() and (t_is_real_latin or not mostly_eth):
-                    valid_chars += 1
-                elif t_has_eth and c.isalnum() and c not in _GARBAGE_CHARS:
+                elif (
+                    (c.isascii() and c.isalpha() and (t_is_real_latin or not mostly_eth))
+                    or (t_has_eth and c.isalnum() and c not in _GARBAGE_CHARS)
+                ):
                     valid_chars += 1
         # Deduplicate double-counting by clamping to 1.0
         valid_script_ratio = min(1.0, valid_chars / len(non_space))
@@ -264,12 +265,12 @@ def fuse_variant_results(results: list[OCRResult]) -> OCRResult | None:
 
         cur_text = str(region.get("text", ""))
         cur_conf = region.get("confidence")
-        cur_score = _score_line(cur_text, cur_conf)
 
-        chosen = dict(region)
-        chosen_variant = best_name
-        chosen_score = cur_score
-
+        # Collect all 1-to-1 aligned line candidates (including best itself) and
+        # add a consensus bonus when multiple variants produce the exact same line.
+        options: list[tuple[str, str, float | None, float]] = [
+            (best_name, cur_text, cur_conf, _score_line(cur_text, cur_conf))
+        ]
         for sib in siblings:
             sib_name = str((sib.metadata or {}).get("variant", sib.engine_name))
             sib_regions = (sib.metadata or {}).get("regions", []) or []
@@ -287,17 +288,51 @@ def fuse_variant_results(results: list[OCRResult]) -> OCRResult | None:
             cand = matches[0]
             cand_text = str(cand.get("text", ""))
             cand_conf = cand.get("confidence")
-            cand_score = _score_line(cand_text, cand_conf)
-            margin = 0.02 if (cur_conf is not None and float(cur_conf) < 0.70) else 0.04
-            if cand_text.strip() != cur_text.strip() and cand_score >= chosen_score + margin:
-                chosen["text"] = cand_text
-                chosen["confidence"] = cand_conf
-                chosen["source_variant"] = sib_name
-                chosen_variant = sib_name
-                chosen_score = cand_score
+            options.append(
+                (sib_name, cand_text, cand_conf, _score_line(cand_text, cand_conf))
+            )
 
-        if chosen_variant != best_name:
+        text_counts: dict[str, int] = {}
+        for _, opt_text, _, _ in options:
+            key = opt_text.strip()
+            text_counts[key] = text_counts.get(key, 0) + 1
+
+        def _option_rank(
+            opt: tuple[str, str, float | None, float],
+            counts: dict[str, int] = text_counts,
+        ) -> float:
+            opt_name, opt_text, _, base_sc = opt
+            agree = counts.get(opt_text.strip(), 1) - 1
+            tie_break = 0.015 if opt_name == best_name else 0.0
+            return base_sc + (0.06 * agree) + tie_break
+
+        chosen_variant, chosen_text, chosen_conf, _ = max(options, key=_option_rank)
+        chosen = dict(region)
+        # Do not replace a line fragment with a line that duplicates an immediate neighbor.
+        neighbor_texts: list[str] = []
+        if fused_regions:
+            neighbor_texts.append(str(fused_regions[-1].get("text", "")).strip())
+        cur_idx = len(fused_regions)
+        if cur_idx + 1 < len(best_regions):
+            neighbor_texts.append(str(best_regions[cur_idx + 1].get("text", "")).strip())
+        dup_neighbor = any(
+            nt
+            and len(nt) >= 8
+            and len(chosen_text.strip()) >= 8
+            and difflib.SequenceMatcher(None, chosen_text.strip(), nt).ratio() >= 0.72
+            for nt in neighbor_texts
+        )
+        if (
+            chosen_variant != best_name
+            and chosen_text.strip() != cur_text.strip()
+            and not dup_neighbor
+        ):
+            chosen["text"] = chosen_text
+            chosen["confidence"] = chosen_conf
+            chosen["source_variant"] = chosen_variant
             upgraded_lines += 1
+        else:
+            chosen_variant = best_name
         source_counts[chosen_variant] = source_counts.get(chosen_variant, 0) + 1
         fused_regions.append(chosen)
 
@@ -314,13 +349,27 @@ def fuse_variant_results(results: list[OCRResult]) -> OCRResult | None:
                 continue
             if _score_line(stext, sconf) < 0.45:
                 continue
-            overlaps_existing = any(
-                fr.get("bbox")
-                and len(fr["bbox"]) == 4
-                and _vertical_overlap(sb, fr["bbox"]) >= 0.25
-                for fr in fused_regions
-            )
-            if not overlaps_existing:
+            # Prevent duplicate lines when curved/fragmented blocks shift y slightly.
+            sy_center = int(sb[1]) + int(sb[3]) * 0.5
+            duplicate = False
+            for fr in fused_regions:
+                fb = fr.get("bbox")
+                if not fb or len(fb) != 4:
+                    continue
+                fy_center = int(fb[1]) + int(fb[3]) * 0.5
+                y_close = abs(sy_center - fy_center) <= max(16.0, max(int(sb[3]), int(fb[3])) * 0.75)
+                if _vertical_overlap(sb, fb) >= 0.15 or y_close:
+                    duplicate = True
+                    break
+                ftext = str(fr.get("text", "")).strip()
+                if ftext and len(stext) >= 8 and len(ftext) >= 8 and (
+                    stext in ftext
+                    or ftext in stext
+                    or difflib.SequenceMatcher(None, stext, ftext).ratio() >= 0.80
+                ):
+                    duplicate = True
+                    break
+            if not duplicate:
                 rec = dict(sr)
                 rec["source_variant"] = sib_name
                 fused_regions.append(rec)
@@ -380,6 +429,7 @@ def fuse_variant_results(results: list[OCRResult]) -> OCRResult | None:
         metadata={
             "variant": "fused",
             "scope": "page",
+            "lang": (best.metadata or {}).get("lang"),
             "preprocessing": "line_fusion",
             "description": "Line-level multi-variant fusion across compatible candidates.",
             "transformations": (best.metadata or {}).get("transformations", []),

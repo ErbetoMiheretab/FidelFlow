@@ -15,12 +15,60 @@ from PIL import Image, ImageDraw, ImageFont
 from .engines.tesseract import TesseractEngine
 
 
+def _easyocr_has_amharic_without_torch() -> bool:
+    """Inspect easyocr/config.py directly without importing easyocr/torch."""
+    import ast
+    import importlib.util
+
+    spec = importlib.util.find_spec("easyocr")
+    if spec is None or not spec.submodule_search_locations:
+        return False
+    config_path = os.path.join(next(iter(spec.submodule_search_locations)), "config.py")
+    if not os.path.exists(config_path):
+        return False
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=config_path)
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "all_lang_list":
+                        langs = ast.literal_eval(node.value)
+                        return any(lang in langs for lang in ("am", "amh"))
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _find_amh_traineddata_info() -> dict:
+    """Locate amh.traineddata and report whether it appears fast or best."""
+    search_dirs: list[str] = []
+    if os.environ.get("TESSDATA_PREFIX"):
+        search_dirs.append(os.environ["TESSDATA_PREFIX"])
+    search_dirs.extend(
+        [
+            "/usr/share/tesseract-ocr/5/tessdata",
+            "/usr/share/tesseract-ocr/4.00/tessdata",
+            "/usr/share/tessdata",
+        ]
+    )
+    for directory in search_dirs:
+        candidate = os.path.join(directory, "amh.traineddata")
+        if os.path.exists(candidate):
+            size_mb = round(os.path.getsize(candidate) / (1024 * 1024), 2)
+            return {"path": candidate, "size_mb": size_mb}
+    return {}
+
+
 def check_engine_capabilities() -> dict:
     """Report which installed engines actually have an Amharic model."""
     status: dict = {"tesseract": {}, "easyocr": {}}
     try:
         engine = TesseractEngine()
         status["tesseract"] = engine.model_status()
+        td = _find_amh_traineddata_info()
+        if td:
+            status["tesseract"]["amh_traineddata"] = td
     except Exception as e:  # noqa: BLE001
         status["tesseract"] = {"error": str(e), "tesseract_amh_available": False}
 
@@ -33,11 +81,9 @@ def check_engine_capabilities() -> dict:
                 "easyocr_amharic_available": False,
             }
         else:
-            from .engines.easyocr_engine import easyocr_supports_amharic
-
             status["easyocr"] = {
                 "installed": True,
-                "easyocr_amharic_available": easyocr_supports_amharic(),
+                "easyocr_amharic_available": _easyocr_has_amharic_without_torch(),
             }
     except Exception as e:  # noqa: BLE001
         status["easyocr"] = {
@@ -117,6 +163,9 @@ def check_system_setup():
         f"  Available Tesseract languages: "
         f"{tesseract.get('available_languages', [])}"
     )
+    td = tesseract.get("amh_traineddata")
+    if td:
+        print(f"  amh.traineddata: {td['path']} ({td['size_mb']} MB)")
 
     easyocr = capabilities.get("easyocr", {})
     if not easyocr.get("installed"):
