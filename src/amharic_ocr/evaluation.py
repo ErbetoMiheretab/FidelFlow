@@ -328,9 +328,17 @@ def _font_has_ethiopic_glyphs(font_path: str) -> bool:
 
 def find_ethiopic_font() -> str | None:
     """Find a locally installed font that can render Ethiopic text."""
+    bundled_noto = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "books",
+        "assets",
+        "fonts",
+        "NotoSerifEthiopic-Regular.ttf",
+    )
     candidates = [
         "/usr/share/fonts/truetype/noto/NotoSansEthiopic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSerifEthiopic-Regular.ttf",
+        bundled_noto,
         "/usr/share/fonts/truetype/abyssinica/AbyssinicaSIL-Regular.ttf",
         "/usr/share/fonts/truetype/fonts-senamirmir-washra/washrab.ttf",
         "/usr/share/fonts/truetype/fonts-senamirmir-washra/jiret.ttf",

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
-import re
 from collections.abc import Callable
 from typing import Any
 
@@ -24,6 +23,8 @@ from .constants import ALL_ETHIOPIC_NUMERALS
 from .engines.tesseract import TesseractEngine
 from .fusion.combiner import (
     OCRResultCombiner,
+    fuse_variant_results,
+    score_ocr_result,
     score_ocr_result_detailed,
 )
 from .io.output_writer import generate_review_report, save_json_output, save_text_output
@@ -35,8 +36,13 @@ from .postprocessing.corrections import (
 from .preprocessing.image_prep import (
     deskew_with_info,
     detect_if_numeral_heavy,
+    normalize_background,
 )
-from .preprocessing.page_analysis import estimate_page_properties
+from .preprocessing.page_analysis import (
+    estimate_orientation,
+    estimate_page_properties,
+    estimate_skew,
+)
 from .preprocessing.page_split import detect_page_gutter
 from .preprocessing.variants import build_preprocessing_variants
 
@@ -60,7 +66,74 @@ def _write_image_file(path: str, image: np.ndarray) -> None:
     encoded.tofile(path)
 
 
-def _make_segments(image: np.ndarray, config: OCRConfig) -> tuple[list[dict], dict]:
+def _apply_quarter_turn(image: np.ndarray, rotate_ccw_deg: int) -> np.ndarray:
+    """Rotate image by 90/180/270 degrees counter-clockwise."""
+    deg = rotate_ccw_deg % 360
+    if deg == 90:
+        return cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if deg == 180:
+        return cv2.rotate(image, cv2.ROTATE_180)
+    if deg == 270:
+        return cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+    return image
+
+
+def _orient_page_image(
+    image: np.ndarray,
+    config: OCRConfig,
+    engine: TesseractEngine | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Detect and correct 90/180/270-degree sideways scans before page splitting."""
+    if not getattr(config, "auto_orient", True):
+        return image, {"applied": False, "rotate_ccw_deg": 0, "requested": False}
+
+    info = estimate_orientation(image)
+    info["requested"] = True
+    info["applied"] = False
+    deg = int(info.get("rotate_ccw_deg", 0))
+
+    if deg == 0 and info.get("vertical_text_likely") and engine is not None and config.use_tesseract:
+        # Compare 90 vs 270 CCW on a compact normalized copy when OSD was uncertain.
+        h, w = image.shape[:2]
+        scale = min(1.0, 1100.0 / max(h, w, 1))
+        small = (
+            cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            if scale < 1.0
+            else image
+        )
+        small_norm = normalize_background(small)
+        lang = engine._resolve_language(config)[0]
+        base_res = engine._run_tesseract(
+            small_norm, whitelist=None, lang=lang, psm=6, oem=1, dpi=300
+        )
+        base_score = score_ocr_result(base_res)
+        best_deg = 0
+        best_score = base_score
+        for cand_deg in (90, 270):
+            rot = _apply_quarter_turn(small_norm, cand_deg)
+            res = engine._run_tesseract(
+                rot, whitelist=None, lang=lang, psm=6, oem=1, dpi=300
+            )
+            sc = score_ocr_result(res)
+            if sc > best_score + 0.08:
+                best_score = sc
+                best_deg = cand_deg
+        if best_deg:
+            deg = best_deg
+            info["rotate_ccw_deg"] = deg
+            info["method"] = "psm6_rotation_probe"
+
+    if deg in (90, 180, 270):
+        image = _apply_quarter_turn(image, deg)
+        info["applied"] = True
+    return image, info
+
+
+def _make_segments(
+    image: np.ndarray,
+    config: OCRConfig,
+    orientation_info: dict | None = None,
+) -> tuple[list[dict], dict]:
     """Return page segments and a diagnostic description of the split choice."""
     w = image.shape[1]
     gutter = detect_page_gutter(image)
@@ -93,9 +166,23 @@ def _make_segments(image: np.ndarray, config: OCRConfig) -> tuple[list[dict], di
         segments = [{"suffix": "", "image": image, "offset": [0, 0]}]
     else:
         split_x = max(1, min(split_x, w - 1))
+        left_end = split_x
+        right_start = split_x
+        band = gutter.get("band")
+        if (
+            mode in ("auto", "forced")
+            and gutter.get("method") == "binding_shadow"
+            and isinstance(band, list)
+            and len(band) == 2
+        ):
+            b0, b1 = int(band[0]), int(band[1])
+            if 0 < b0 < b1 < w - 1 and (b1 - b0) <= max(10, int(w * 0.06)):
+                left_end = b0
+                right_start = b1 + 1
+
         segments = [
-            {"suffix": "a", "image": image[:, :split_x], "offset": [0, 0]},
-            {"suffix": "b", "image": image[:, split_x:], "offset": [split_x, 0]},
+            {"suffix": "a", "image": image[:, :left_end], "offset": [0, 0]},
+            {"suffix": "b", "image": image[:, right_start:], "offset": [right_start, 0]},
         ]
 
     segmentation = {
@@ -103,6 +190,7 @@ def _make_segments(image: np.ndarray, config: OCRConfig) -> tuple[list[dict], di
         "split_x": split_x,
         "warnings": warnings + list(gutter.get("warnings", [])),
         "gutter": gutter,
+        "orientation": orientation_info or {},
         "segments": [
             {
                 "suffix": seg["suffix"],
@@ -153,15 +241,18 @@ def _process_segment(
     config: OCRConfig,
     segmentation: dict,
     segment_info: dict,
+    tesseract_engine: TesseractEngine | None = None,
 ) -> dict:
     original_segment = segment_image
-    properties = estimate_page_properties(original_segment)
+    skew_info = estimate_skew(original_segment, max_angle=config.max_deskew_angle)
+    properties = estimate_page_properties(original_segment, skew_info=skew_info)
     numeral_heavy = detect_if_numeral_heavy(original_segment) if config.detect_numerals else False
 
     working_image, skew_info = deskew_with_info(
         original_segment,
         max_angle=config.max_deskew_angle,
         enabled=config.auto_deskew,
+        skew_info=skew_info,
     )
     geometry_transformations: list[dict] = [
         {
@@ -185,24 +276,25 @@ def _process_segment(
     warnings: list[str] = []
     model_status: dict[str, Any] = {}
     numeral_candidates = []
+    engine = tesseract_engine
 
     if config.use_tesseract:
-        engine = TesseractEngine()
+        if engine is None:
+            engine = TesseractEngine()
         model_status["tesseract"] = engine.model_status()
         language_notes = engine._resolve_language(config)[1]
         warnings.extend(language_notes)
-        candidates.extend(engine.recognize_variants(variants, config))
-
-        if (
-            config.include_numeral_candidate
-            and config.detect_numerals
-            and numeral_heavy
-        ):
-            numeral_candidates.append(
-                engine.ocr_numerals_only(
-                    working_image, use_sauvola=bool(config.use_sauvola)
-                )
+        expected_rows = round(
+            float(properties.get("text_row_ratio", 0.0)) * properties.get("height", 0)
+        )
+        candidates.extend(
+            engine.recognize_variants(
+                variants,
+                config,
+                expected_text_rows=expected_rows,
+                ink_ratio=properties.get("ink_ratio"),
             )
+        )
 
     if config.use_easyocr:
         try:
@@ -222,7 +314,11 @@ def _process_segment(
         except Exception as e:  # noqa: BLE001
             warnings.append(f"EasyOCR could not run: {e}")
 
-    candidates.extend(numeral_candidates)
+    if getattr(config, "line_level_fusion", True):
+        fused = fuse_variant_results(candidates)
+        if fused is not None:
+            candidates.append(fused)
+
     selectable = [
         r
         for r in candidates
@@ -232,7 +328,48 @@ def _process_segment(
         selectable = candidates
 
     selected = OCRResultCombiner.combine(selectable)
+
+    # Selective mixed-English refinement only on suspicious lines when amh-primary.
+    if (
+        config.use_tesseract
+        and engine is not None
+        and getattr(config, "auto_mixed_english", True)
+        and (selected.metadata or {}).get("lang") == "amh"
+    ):
+        selected_is_deskewed = any(
+            tr.get("name") == "deskew" and tr.get("applied")
+            for tr in ((selected.metadata or {}).get("transformations") or [])
+        )
+        ref_base = working_image if selected_is_deskewed else original_segment
+        ref_norm = normalize_background(ref_base)
+        refined = engine.refine_mixed_english_lines(ref_norm, selected, config)
+        if refined is not None:
+            candidates.append(refined)
+            selected = refined
+
     selected_metadata = selected.metadata or {}
+
+    if (
+        config.use_tesseract
+        and engine is not None
+        and config.include_numeral_candidate
+        and config.detect_numerals
+    ):
+        region_num = engine.ocr_numeral_regions(
+            working_image,
+            selected_metadata.get("regions", []) or [],
+            use_sauvola=bool(config.use_sauvola),
+        )
+        if region_num is not None:
+            numeral_candidates.append(region_num)
+        elif numeral_heavy:
+            numeral_candidates.append(
+                engine.ocr_numerals_only(
+                    working_image, use_sauvola=bool(config.use_sauvola)
+                )
+            )
+
+    candidates.extend(numeral_candidates)
     raw_text = selected.text
 
     post = post_process_text_with_report(
@@ -241,8 +378,13 @@ def _process_segment(
         apply_numeral_corrections=config.apply_numeral_corrections,
         convert_latin_digits=config.convert_latin_digits,
         deduplicate_numeral_runs=config.deduplicate_numeral_runs,
+        normalize_ethiopic_punctuation=getattr(
+            config, "normalize_ethiopic_punctuation", True
+        ),
         clean_margin_artifacts_enabled=config.clean_margin_artifacts,
         strip_margin_noise_edges=config.strip_margin_noise_edges,
+        regions=selected_metadata.get("regions"),
+        image_shape=original_segment.shape,
     )
     final_text = post["text"]
     numerals_found = extract_ethiopic_numerals(final_text)
@@ -348,7 +490,13 @@ def process_page_image(
     if original_image_path:
         _write_image_file(original_image_path, image)
 
-    segments, segmentation = _make_segments(image, config)
+    tesseract_engine = TesseractEngine() if config.use_tesseract else None
+    oriented_image, orientation_info = _orient_page_image(
+        image, config, engine=tesseract_engine
+    )
+    segments, segmentation = _make_segments(
+        oriented_image, config, orientation_info=orientation_info
+    )
     results: list[dict[str, Any]] = []
 
     for segment in segments:
@@ -361,6 +509,7 @@ def process_page_image(
                     config,
                     segmentation,
                     segment,
+                    tesseract_engine=tesseract_engine,
                 )
             )
         except Exception as e:  # noqa: BLE001
@@ -588,16 +737,25 @@ def run_pipeline(
         os.makedirs(config.rendered_dir, exist_ok=True)
         slug = safe_slug(template.title)
 
+        renderer = BookRenderer(template)
         render_jobs: list[tuple[str, str, Callable[[str], str]]] = []
         if config.render_pdf:
             pdf_rendered_out = os.path.join(config.rendered_dir, f"{slug}.pdf")
             render_jobs.append(
-                ("PDF", pdf_rendered_out, lambda path, r=BookRenderer(template): r.render_pdf(all_results, path))
+                (
+                    "PDF",
+                    pdf_rendered_out,
+                    lambda path, r=renderer: r.render_pdf(all_results, path),
+                )
             )
         if config.render_epub:
             epub_rendered_out = os.path.join(config.rendered_dir, f"{slug}.epub")
             render_jobs.append(
-                ("EPUB", epub_rendered_out, lambda path, r=BookRenderer(template): r.render_epub(all_results, path))
+                (
+                    "EPUB",
+                    epub_rendered_out,
+                    lambda path, r=renderer: r.render_epub(all_results, path),
+                )
             )
 
         errors: list[Exception] = []

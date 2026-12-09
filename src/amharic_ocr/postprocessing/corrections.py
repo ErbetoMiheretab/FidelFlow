@@ -105,22 +105,44 @@ def deduplicate_numeral_loops(text: str) -> str:
 _deduplicate_numeral = deduplicate_numeral_loops
 
 
+def _int_to_ethiopic(value: int) -> str:
+    """Convert a positive integer into positional Ethiopic numeral notation."""
+    if value <= 0:
+        return str(value)
+    if value >= 10000:
+        myriads, rem = divmod(value, 10000)
+        prefix = "" if myriads == 1 else _int_to_ethiopic(myriads)
+        suffix = _int_to_ethiopic(rem) if rem else ""
+        return f"{prefix}፼{suffix}"
+    if value >= 100:
+        hundreds, rem = divmod(value, 100)
+        prefix = "" if hundreds == 1 else _int_to_ethiopic(hundreds)
+        suffix = _int_to_ethiopic(rem) if rem else ""
+        return f"{prefix}፻{suffix}"
+    tens = (value // 10) * 10
+    ones = value % 10
+    return (
+        ETHIOPIC_NUMERALS.get(str(tens), "")
+        + ETHIOPIC_NUMERALS.get(str(ones), "")
+    )
+
+
 def convert_digits_to_ethiopic(text: str) -> str:
     """
-    Convert standalone Latin digit runs to Ethiopic numerals.
+    Convert standalone Latin digit runs to proper Ethiopic numerals.
 
     .. warning::
        This is opt-in. It can change dates, page numbers, measurements and
-       mixed-script identifiers. The function only touches digit runs that are
-       not embedded inside an alphanumeric token.
+       mixed-script identifiers. The function only touches standalone positive
+       integer runs that are not embedded inside an alphanumeric token.
     """
-    sorted_keys = sorted(ETHIOPIC_NUMERALS.keys(), key=len, reverse=True)
 
     def convert_run(match: re.Match) -> str:
-        value = match.group(0)
-        for key in sorted_keys:
-            value = value.replace(key, ETHIOPIC_NUMERALS[key])
-        return value
+        raw = match.group(0)
+        num = int(raw)
+        if num <= 0:
+            return raw
+        return _int_to_ethiopic(num)
 
     return re.sub(r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])", convert_run, text)
 
@@ -170,6 +192,114 @@ def clean_margin_artifacts(
     return re.sub(r"\n{3,}", "\n\n", result).strip(), removed
 
 
+_FIDEL_LETTER_RE = r"[\u1200-\u135A]"
+_MIXED_TOKEN_RE = re.compile(r"(?:[A-Za-z][\u1200-\u137f]|[\u1200-\u137f][A-Za-z])")
+_ISOLATED_CAPS_RE = re.compile(r"\b[A-Z]{2}\b")
+
+
+def normalize_ethiopic_punctuation_text(text: str) -> tuple[str, int]:
+    """
+    Conservatively repair unambiguous wordspace/punctuation corruptions.
+
+    Fixes duplicate ``፡፤``/``፤፡``/``፡:`` collisions, ASCII colons ``:`` sitting
+    directly between Ethiopic Fidel letters, and isolated ``|`` or ``+`` scanner
+    glyphs between Fidel words. Genuine ``፤`` semicolons are left untouched.
+    """
+    if not text:
+        return text, 0
+
+    changes = 0
+    updated = text
+
+    # Collapse obvious double-read wordspace collisions when hulet-neteb is present.
+    if "፡" in updated:
+        for bad in ("፤፡", "፡፤", "፡:", ":፡"):
+            count = updated.count(bad)
+            if count:
+                updated = updated.replace(bad, "፡")
+                changes += count
+
+    uses_hulet_neteb = updated.count("፡") >= 3 or (
+        updated.count("፡") >= 1 and len(updated.split()) <= 20
+    )
+
+    # ASCII ':' directly between two Fidel letters is a misread '፡'.
+    colon_pat = re.compile(rf"({_FIDEL_LETTER_RE})\s*:\s*({_FIDEL_LETTER_RE})")
+    if uses_hulet_neteb or len(colon_pat.findall(updated)) >= 2:
+        updated, n = colon_pat.subn(r"\1 ፡ \2", updated)
+        changes += n
+        if n > 0:
+            uses_hulet_neteb = True
+
+    # Isolated '|' or '+' flanked by whitespace between Fidel words.
+    sep_pat = re.compile(rf"({_FIDEL_LETTER_RE})\s+[|+]\s+({_FIDEL_LETTER_RE})")
+    replacement = r"\1 ፡ \2" if uses_hulet_neteb else r"\1 \2"
+    updated, n = sep_pat.subn(replacement, updated)
+    changes += n
+
+    return updated, changes
+
+
+def _remove_margin_region_noise(
+    text: str,
+    regions: list[dict] | None,
+    image_shape: tuple[int, ...] | None,
+) -> tuple[str, int]:
+    """Remove tiny 1-2 char non-Ethiopic/non-digit edge dust using bbox geometry."""
+    if not regions or not image_shape or len(image_shape) < 2:
+        return text, 0
+
+    h, w = int(image_shape[0]), int(image_shape[1])
+    if h <= 0 or w <= 0:
+        return text, 0
+
+    body_boxes = [
+        r["bbox"]
+        for r in regions
+        if r.get("bbox")
+        and len(r["bbox"]) == 4
+        and len(str(r.get("text", "")).strip()) >= 8
+    ]
+    if len(body_boxes) < 3:
+        return text, 0
+
+    lefts = sorted(int(b[0]) for b in body_boxes)
+    rights = sorted(int(b[0]) + int(b[2]) for b in body_boxes)
+    body_x0 = lefts[max(0, len(lefts) // 10)]
+    body_x1 = rights[min(len(rights) - 1, (len(rights) * 9) // 10)]
+
+    noise_texts: set[str] = set()
+    for r in regions:
+        t = str(r.get("text", "")).strip()
+        if not t or len(t) > 2:
+            continue
+        # Never drop Ethiopic letters/numerals or standalone Arabic digits (page nums).
+        if any("\u1200" <= c <= "\u137f" or c.isdigit() for c in t):
+            continue
+        bbox = r.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        bx, by, bw, bh = [int(v) for v in bbox]
+        conf = r.get("confidence")
+        outside_x = (bx + bw) < (body_x0 - 8) or bx > (body_x1 + 8)
+        extreme_y = by < int(h * 0.03) or (by + bh) > int(h * 0.97)
+        low_conf = conf is None or float(conf) < 0.72
+        if (outside_x or extreme_y) and low_conf:
+            noise_texts.add(t)
+
+    if not noise_texts:
+        return text, 0
+
+    removed = 0
+    kept_lines: list[str] = []
+    for line in text.split("\n"):
+        if line.strip() in noise_texts:
+            removed += 1
+            continue
+        kept_lines.append(line)
+    return "\n".join(kept_lines), removed
+
+
 def post_process_text_with_report(
     text: str,
     is_numeral_heavy: bool = False,
@@ -177,8 +307,11 @@ def post_process_text_with_report(
     apply_numeral_corrections: bool = True,
     convert_latin_digits: bool = False,
     deduplicate_numeral_runs: bool = False,
+    normalize_ethiopic_punctuation: bool = True,
     clean_margin_artifacts_enabled: bool = True,
     strip_margin_noise_edges: bool = False,
+    regions: list[dict] | None = None,
+    image_shape: tuple[int, ...] | None = None,
 ) -> dict:
     """
     Apply conservative cleanup and return both cleaned text and an audit trail.
@@ -201,7 +334,8 @@ def post_process_text_with_report(
         )
     text = corrected
 
-    if is_numeral_heavy and apply_numeral_corrections:
+    has_ethiopic_numeral = any(c in _NUMERAL_SET for c in text)
+    if apply_numeral_corrections and (is_numeral_heavy or has_ethiopic_numeral):
         before = text
         text = correct_latin_lookalikes(text)
         if text != before:
@@ -225,6 +359,17 @@ def post_process_text_with_report(
                 }
             )
 
+    if normalize_ethiopic_punctuation:
+        text, punct_count = normalize_ethiopic_punctuation_text(text)
+        if punct_count:
+            changes.append(
+                {
+                    "type": "ethiopic_punctuation_normalized",
+                    "count": punct_count,
+                    "detail": "Repaired unambiguous ':' / '|' / '+' or collided hulet-neteb punctuation.",
+                }
+            )
+
     suspicious_runs = find_suspicious_numeral_runs(text)
     if suspicious_runs:
         review_flags.append(
@@ -245,6 +390,15 @@ def post_process_text_with_report(
                 review_flags.append("Numeral de-duplication was requested but made no change.")
 
     if clean_margin_artifacts_enabled:
+        text, region_removed = _remove_margin_region_noise(text, regions, image_shape)
+        if region_removed:
+            changes.append(
+                {
+                    "type": "margin_region_noise_removed",
+                    "count": region_removed,
+                    "detail": "Tiny low-confidence margin specks outside the text body were removed.",
+                }
+            )
         text, removed_lines = clean_margin_artifacts(
             text, strip_edges=strip_margin_noise_edges
         )
@@ -256,6 +410,17 @@ def post_process_text_with_report(
                     "detail": "Lines containing only scanner-noise characters were removed.",
                 }
             )
+
+    # Non-destructive review flags for mixed-script or Latin-noise bursts.
+    mixed_hits = _MIXED_TOKEN_RE.findall(text)
+    if len(mixed_hits) >= 3:
+        review_flags.append(f"Mixed-script tokens detected ({len(mixed_hits)})")
+    eth_count = sum(1 for c in text if "\u1200" <= c <= "\u137f")
+    caps_noise = _ISOLATED_CAPS_RE.findall(text)
+    if eth_count > 100 and len(caps_noise) >= 5:
+        review_flags.append(
+            f"Isolated 2-letter uppercase Latin tokens in Amharic text ({len(caps_noise)})"
+        )
 
     return {
         "raw_text": original,
@@ -272,6 +437,7 @@ def post_process_text(
     apply_numeral_corrections: bool = True,
     convert_latin_digits: bool = False,
     deduplicate_numeral_runs: bool = False,
+    normalize_ethiopic_punctuation: bool = True,
     clean_margin_artifacts_enabled: bool = True,
     strip_margin_noise_edges: bool = False,
 ) -> str:
@@ -282,6 +448,7 @@ def post_process_text(
         apply_numeral_corrections=apply_numeral_corrections,
         convert_latin_digits=convert_latin_digits,
         deduplicate_numeral_runs=deduplicate_numeral_runs,
+        normalize_ethiopic_punctuation=normalize_ethiopic_punctuation,
         clean_margin_artifacts_enabled=clean_margin_artifacts_enabled,
         strip_margin_noise_edges=strip_margin_noise_edges,
     )["text"]
