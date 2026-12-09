@@ -32,12 +32,12 @@ def normalize_background(
 
     h, w = gray.shape[:2]
     scale = min(0.25, 600.0 / max(h, w, 1))
-    sw = max(1, int(round(w * scale)))
-    sh = max(1, int(round(h * scale)))
+    sw = max(1, round(w * scale))
+    sh = max(1, round(h * scale))
     small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
 
     if glyph_height is not None and glyph_height > 0:
-        target_k = int(round(glyph_height * scale * 2.2))
+        target_k = round(glyph_height * scale * 2.2)
     else:
         target_k = min(sw, sh) // 20
     k = max(9, min(35, target_k | 1))
@@ -284,7 +284,7 @@ def _choose_sauvola_window(
 ) -> int:
     h, w = shape[:2]
     if glyph_height is not None and glyph_height > 0:
-        win = int(round(glyph_height * 1.25)) | 1
+        win = round(glyph_height * 1.25) | 1
     else:
         win = max(25, (min(h, w) // 30) | 1)
     win = max(15, min(55, win))

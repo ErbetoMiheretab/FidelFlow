@@ -13,7 +13,6 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-
 from .image_prep import normalize_background
 
 
@@ -109,7 +108,7 @@ def detect_page_gutter(
     image: np.ndarray,
     search_min: float = 0.25,
     search_max: float = 0.75,
-    min_band_ratio: float = 0.004,
+    min_band_ratio: float = 0.015,
     min_side_ink: float = 0.005,
     min_facing_aspect: float = 1.05,
 ) -> dict:
@@ -173,7 +172,7 @@ def detect_page_gutter(
 
     content_center = (content_x0 + content_x1) / 2.0
     half_content = max(content_w / 2.0, 1.0)
-    min_band = max(3, int(content_w * min_band_ratio))
+    min_band = max(12, int(content_w * min_band_ratio))
     candidates: list[dict] = []
 
     def _side_ink(start: int, end: int) -> tuple[float, float]:

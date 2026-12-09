@@ -24,7 +24,7 @@ def _fast_illumination_normalize(gray: np.ndarray) -> np.ndarray:
         return gray
     h, w = gray.shape[:2]
     scale = min(0.25, 400.0 / max(h, w, 1))
-    sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
     small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
     k = max(9, min(25, (min(sw, sh) // 20) | 1))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
@@ -82,9 +82,13 @@ def estimate_glyph_height(image: np.ndarray) -> float | None:
         cw = int(stats[i, cv2.CC_STAT_WIDTH])
         ch = int(stats[i, cv2.CC_STAT_HEIGHT])
         area = int(stats[i, cv2.CC_STAT_AREA])
-        if 6 <= ch <= max_ch and 3 <= cw <= max_cw and area >= 12:
-            if max(cw, ch) / max(min(cw, ch), 1) <= 5.0:
-                heights.append(ch)
+        if (
+            6 <= ch <= max_ch
+            and 3 <= cw <= max_cw
+            and area >= 12
+            and max(cw, ch) / max(min(cw, ch), 1) <= 5.0
+        ):
+            heights.append(ch)
 
     if len(heights) < 10:
         return None
@@ -101,7 +105,7 @@ def estimate_orientation(image: np.ndarray) -> dict:
     gray = _to_gray(image)
     h, w = gray.shape[:2]
     info: dict = {
-        "rotate_deg": 0,
+        "rotate_ccw_deg": 0,
         "vertical_text_likely": False,
         "h_var": 0.0,
         "v_var": 0.0,
@@ -119,29 +123,40 @@ def estimate_orientation(image: np.ndarray) -> dict:
     if np.count_nonzero(binary) < 80:
         return info
 
-    row_prof = np.mean(binary > 0, axis=1)
-    col_prof = np.mean(binary > 0, axis=0)
+    sh_b, sw_b = binary.shape[:2]
+    my, mx = max(2, int(sh_b * 0.05)), max(2, int(sw_b * 0.05))
+    inner = binary[my : sh_b - my, mx : sw_b - mx] if sh_b > 20 and sw_b > 20 else binary
+    if np.count_nonzero(inner) < 80:
+        inner = binary
+
+    row_prof = np.mean(inner > 0, axis=1)
+    col_prof = np.mean(inner > 0, axis=0)
     h_var = float(np.var(row_prof))
     v_var = float(np.var(col_prof))
     info["h_var"] = round(h_var, 6)
     info["v_var"] = round(v_var, 6)
 
-    if h_var > 1e-6 and v_var > h_var * 1.65:
+    if h_var > 1e-6 and v_var > h_var * 2.2:
         info["vertical_text_likely"] = True
-        # Try Tesseract OSD if installed to disambiguate 90 vs 270
+        # Try Tesseract OSD if installed; note Tesseract OSD 'Rotate: D' is
+        # counter-clockwise degrees (90 = ROTATE_90_COUNTERCLOCKWISE).
         try:
             import re
+
             import pytesseract
 
             osd = pytesseract.image_to_osd(small)
-            match = re.search(r"Rotate:\s*(\d+)", osd)
-            if match:
-                deg = int(match.group(1)) % 360
+            rot_match = re.search(r"Rotate:\s*(\d+)", osd)
+            conf_match = re.search(r"Orientation confidence:\s*([0-9.]+)", osd)
+            osd_conf = float(conf_match.group(1)) if conf_match else 0.0
+            info["osd_confidence"] = round(osd_conf, 3)
+            if rot_match and osd_conf >= 2.0:
+                deg = int(rot_match.group(1)) % 360
                 if deg in (90, 180, 270):
-                    info["rotate_deg"] = deg
+                    info["rotate_ccw_deg"] = deg
                     info["method"] = "tesseract_osd"
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            info["osd_error"] = str(exc)
 
     return info
 

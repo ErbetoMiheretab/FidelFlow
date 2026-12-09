@@ -148,6 +148,30 @@ def build_preprocessing_variants(
             )
         else:
             scale_factor = 1.0
+    elif glyph_height is not None and glyph_height > 55.0:
+        scale_factor = max(0.45, 38.0 / glyph_height)
+        if scale_factor <= 0.85:
+            before_shape = list(cleaned_gray.shape)
+            cleaned_gray = cv2.resize(
+                cleaned_gray,
+                None,
+                fx=scale_factor,
+                fy=scale_factor,
+                interpolation=cv2.INTER_AREA,
+            )
+            glyph_height = glyph_height * scale_factor
+            scale_changes.append(
+                {
+                    "name": "glyph_scale_normalize",
+                    "requested": False,
+                    "applied": True,
+                    "scale_factor": round(float(scale_factor), 3),
+                    "before_shape": before_shape,
+                    "after_shape": list(cleaned_gray.shape),
+                }
+            )
+        else:
+            scale_factor = 1.0
 
     cleaned_transformations = (
         list(geometry_transformations or []) + cleanup_changes + scale_changes
