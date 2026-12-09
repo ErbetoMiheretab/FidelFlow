@@ -183,10 +183,10 @@ class TesseractEngine(OCREngine):
             else:
                 line_conf = None
 
-            bx = int(round(left * inv_scale))
-            by = int(round(top * inv_scale))
-            bw = max(1, int(round((right - left) * inv_scale)))
-            bh = max(1, int(round((bottom - top) * inv_scale)))
+            bx = round(left * inv_scale)
+            by = round(top * inv_scale)
+            bw = max(1, round((right - left) * inv_scale))
+            bh = max(1, round((bottom - top) * inv_scale))
             regions.append(
                 {
                     "order": order,
@@ -502,15 +502,30 @@ class TesseractEngine(OCREngine):
         eng_stripped = eng_text.strip()
         if not eng_stripped or eng_stripped == amh_text.strip():
             return False
-        if not _GENUINE_LATIN_WORD_RE.search(eng_stripped):
-            return False
 
-        # Reject 1-2 char all-caps Latin noise unless there is also a real 3+ char word.
+        # Allow repairing obvious digit-Ethiopic collisions (e.g. '19ፀ6' -> '1996').
+        amh_digit_collision = bool(
+            re.search(r"(?:\d[\u1200-\u135A]|[\u1200-\u135A]\d)", amh_text)
+        )
+        eng_digit_collision = bool(
+            re.search(r"(?:\d[\u1200-\u135A]|[\u1200-\u135A]\d)", eng_stripped)
+        )
+        digit_repair = (
+            amh_digit_collision
+            and not eng_digit_collision
+            and bool(re.search(r"\d{2,}", eng_stripped))
+        )
+
         latin_tokens = re.findall(r"[A-Za-z]+", eng_stripped)
         long_latin = [t for t in latin_tokens if len(t) >= 3]
         short_caps = [t for t in latin_tokens if len(t) <= 2 and t.isupper()]
-        if not long_latin and "©" not in eng_stripped:
-            return False
+
+        if not digit_repair:
+            if not _GENUINE_LATIN_WORD_RE.search(eng_stripped):
+                return False
+            if not long_latin and "©" not in eng_stripped:
+                return False
+
         if len(short_caps) > len(long_latin) + 1:
             return False
 
@@ -521,6 +536,16 @@ class TesseractEngine(OCREngine):
             return False
 
         base_conf = float(amh_conf) if amh_conf is not None else 0.5
+        if digit_repair and eng_conf >= base_conf:
+            return True
+        # When amh emitted multi-collision garbage (e.g. '568በከር1 ... (78በ15ር8በክ6ዙ'
+        # or '(06 |በ5ሀበኋበር9') and amh+eng replaces it with clean English words,
+        # prefer the clean English reading even if amh's hallucination had ~0.75 conf.
+        multi_collision = len(
+            re.findall(r"(?:\d[\u1200-\u135A]|[\u1200-\u135A]\d)", amh_text)
+        ) >= 2 or (amh_digit_collision and "(" in amh_text and len(long_latin) >= 1)
+        if multi_collision and not eng_digit_collision and long_latin and eng_conf >= max(0.58, base_conf - 0.08):
+            return True
         if base_conf < 0.60 and eng_conf >= 0.75:
             return True
         return eng_conf >= base_conf + 0.08
@@ -706,9 +731,21 @@ class TesseractEngine(OCREngine):
                 and covered_height < expected_text_rows * 0.45
             )
             too_sparse = len(best_so_far.text.strip()) < 60 and (ink_ratio or 0.0) > 0.008
-            low_conf = best_so_far.confidence < 0.72
+            low_conf = best_so_far.confidence < 0.78
+            # Also trigger PSM 6 if PSM 3 shattered lines into multiple short blocks
+            # (common on curved/photographed book pages).
+            shattered_blocks = False
+            if len(best_regions) >= 6:
+                widths = sorted(
+                    int(r["bbox"][2])
+                    for r in best_regions
+                    if r.get("bbox") and len(r["bbox"]) == 4
+                )
+                blocks = {r.get("block") for r in best_regions}
+                if widths and len(blocks) >= 3 and widths[len(widths) // 2] < max(w for w in widths) * 0.55:
+                    shattered_blocks = True
 
-            if too_sparse or low_conf or low_coverage:
+            if too_sparse or low_conf or low_coverage or shattered_blocks:
                 # Prefer the best cleaned variant for PSM 6 fallback.
                 best_clean = None
                 clean_pairs = [
